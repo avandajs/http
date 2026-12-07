@@ -356,3 +356,155 @@ test("a request filtering on an excluded column gets a 400", async () => {
   });
   assert.strictEqual(visible.status, 200);
 });
+
+test("filters use whereAlways() when the model has it, so orWhere() can't widen them", () => {
+  class OrmModel extends FakeModel {
+    constructor() {
+      super();
+      this.required = [];
+    }
+    whereAlways(clause) {
+      this.required.push(clause);
+      return this;
+    }
+  }
+  const model = Query.bindFilters(new OrmModel(), { id: { op: ">", vl: 0 } });
+  assert.deepStrictEqual(model.required, [{ id: { [Op.gt]: 0 } }]);
+  assert.deepStrictEqual(model.clauses, []);
+});
+
+// --- `exclude` on data returned without a Response
+const rows = () => [{ id: 1, email: "a@x", password: "$argon2id$secret" }];
+Hidden.prototype.rawList = function () {
+  return rows();
+};
+Hidden.prototype.rawOne = function () {
+  // stands in for a Sequelize instance: only its toJSON() shows the columns
+  return { toJSON: () => rows()[0] };
+};
+decorate(Hidden, "rawList", Get());
+decorate(Hidden, "rawOne", Get());
+
+test("excluded columns are dropped from raw data a controller returns", async () => {
+  for (const f of ["rawList", "rawOne"]) {
+    const viaGraph = await (await graph({ n: "Hidden", f, t: "s", c: ["*"] })).text();
+    const viaRest = await (await fetch(`http://${host}/rest/Hidden/${f}`)).text();
+    for (const body of [viaGraph, viaRest]) {
+      assert.ok(!body.includes("password"), `${f}: ${body}`);
+      assert.ok(body.includes("a@x"), `${f}: ${body}`);
+    }
+  }
+});
+
+// --- outbound calls made with the incoming request
+const http = require("http");
+let upstreamUrl;
+const outbound = [];
+Hidden.prototype.relay = async function (res, req) {
+  await req.get(upstreamUrl);
+  await req.post(upstreamUrl);
+  await req.delete(upstreamUrl);
+  await new (req.constructor)()
+    .setHeaders({ "x-api-key": "server-key" })
+    .setData({ amount: 5 })
+    .post(upstreamUrl);
+  return res.success("ok", {});
+};
+decorate(Hidden, "relay", Post());
+
+test("the incoming request's headers and body are never forwarded upstream", async () => {
+  const upstream = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      outbound.push({ method: req.method, headers: req.headers, body });
+      res.end("{}");
+    });
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  upstreamUrl = `http://127.0.0.1:${upstream.address().port}/`;
+
+  try {
+    const res = await fetch(
+      `http://${host}/graph?query=${encodeURIComponent(
+        JSON.stringify({ n: "Hidden", f: "relay", t: "s", c: ["*"] })
+      )}`,
+      {
+        method: "POST",
+        headers: {
+          authorization: "Bearer victim-token",
+          cookie: "sid=victim",
+          "content-type": "application/json",
+        },
+        // as axios config this would route the call through a proxy
+        body: JSON.stringify({ password: "hunter2", proxy: { host: "evil", port: 1 } }),
+      }
+    );
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(outbound.length, 4);
+
+    for (const call of outbound.slice(0, 3)) {
+      assert.strictEqual(call.headers.authorization, undefined, call.method);
+      assert.strictEqual(call.headers.cookie, undefined, call.method);
+      assert.ok(!call.body.includes("hunter2"), call.method);
+    }
+    // what the developer set explicitly is still sent
+    assert.strictEqual(outbound[3].headers["x-api-key"], "server-key");
+    assert.deepStrictEqual(JSON.parse(outbound[3].body), { amount: 5 });
+  } finally {
+    upstream.close();
+  }
+});
+
+// --- malformed websocket frames must not crash the process (pre-auth DoS)
+// These run in the test process alongside the server. Without the connection's
+// 'error' listener, ws throws an unhandled 'error' that would take this whole
+// process down, so the suite itself would die rather than just failing.
+const net = require("net");
+
+function sendRawFrame(frame) {
+  return new Promise((resolve) => {
+    const socket = net.connect(server.address().port, "127.0.0.1");
+    socket.on("error", () => {});
+    const query = encodeURIComponent(JSON.stringify({ n: "Thing", f: "open", c: ["*"] }));
+    socket.write(
+      `GET /watch?query=${query} HTTP/1.1\r\n` +
+        `Host: ${host}\r\nOrigin: ${ALLOWED}\r\n` +
+        `Connection: Upgrade\r\nUpgrade: websocket\r\n` +
+        `Sec-WebSocket-Version: 13\r\n` +
+        `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`
+    );
+    socket.once("data", async () => {
+      await sleep(100);
+      socket.write(frame);
+      await sleep(200);
+      socket.destroy();
+      resolve();
+    });
+  });
+}
+
+test("a malformed websocket frame is absorbed and the server keeps serving", async () => {
+  const len64 = (n) => {
+    const b = Buffer.alloc(8);
+    b.writeBigUInt64BE(BigInt(n));
+    return b;
+  };
+  const mask = Buffer.alloc(4);
+  const vectors = {
+    "unmasked frame": Buffer.from([0x81, 0x02, 0x7b, 0x7d]),
+    "reserved opcode": Buffer.concat([Buffer.from([0x83, 0x80]), mask]),
+    "frame larger than maxPayload": Buffer.concat([
+      Buffer.from([0x82, 0xff]),
+      len64(101 * 1024 * 1024),
+      mask,
+    ]),
+  };
+
+  for (const [name, frame] of Object.entries(vectors)) {
+    await sendRawFrame(frame);
+    // the process is still alive (we got here) and still answers requests
+    const res = await graph({ n: "Thing", f: "open", c: ["*"] }, { origin: ALLOWED });
+    assert.strictEqual(res.status, 200, name);
+  }
+});

@@ -8,6 +8,7 @@ import { Model } from "@avanda/orm";
 import Event, { Broadcastable } from "../graph/event";
 import { clientErrorResponse, logRenderError } from "../errors";
 import { expose } from "./exposed";
+import StreamSocket from "../socket";
 
 export default function (props: WatchableProps): any {
   props.immediate =
@@ -118,7 +119,14 @@ export default function (props: WatchableProps): any {
             }
           }
         } else {
+          // a refused subscription has nothing left to deliver: say why, then
+          // close, so the socket doesn't sit open holding server resources
           response.sendResponseAsWsMessage(middlewareCheck);
+          if (response.wsCLient)
+            new StreamSocket(response.wsCLient).close(
+              4401,
+              middlewareCheck.message ?? "Unauthorized"
+            );
         }
       } else {
         return null;

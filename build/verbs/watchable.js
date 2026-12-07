@@ -31,6 +31,7 @@ require("reflect-metadata");
 const event_1 = __importStar(require("../graph/event"));
 const errors_1 = require("../errors");
 const exposed_1 = require("./exposed");
+const socket_1 = __importDefault(require("../socket"));
 function default_1(props) {
     props.immediate =
         typeof props.immediate == "undefined" ? true : props.immediate;
@@ -40,6 +41,7 @@ function default_1(props) {
         // descriptor.
         const originalMethod = descriptor.value;
         descriptor.value = async function (...args) {
+            var _a;
             let request = args[1];
             let model = args[2];
             let response = args[0];
@@ -106,7 +108,11 @@ function default_1(props) {
                     }
                 }
                 else {
+                    // a refused subscription has nothing left to deliver: say why, then
+                    // close, so the socket doesn't sit open holding server resources
                     response.sendResponseAsWsMessage(middlewareCheck);
+                    if (response.wsCLient)
+                        new socket_1.default(response.wsCLient).close(4401, (_a = middlewareCheck.message) !== null && _a !== void 0 ? _a : "Unauthorized");
                 }
             }
             else {

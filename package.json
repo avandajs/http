@@ -1,6 +1,6 @@
 {
   "name": "@avanda/http",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "Avanda http module ",
   "main": "build/index.js",
   "types": "index.ts",
@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@avanda/app": "^2.7.8",
-    "@avanda/orm": "^0.4.0",
+    "@avanda/orm": "^0.4.2",
     "axios": "^1.13.5",
     "body-parser": "^1.19.0",
     "cors": "^2.8.5",

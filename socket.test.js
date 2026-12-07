@@ -285,3 +285,108 @@ test("Event.remove drops only the given callback", async () => {
   assert.deepStrictEqual(got, [["second", 1]]);
   await Event.remove("solo", second);
 });
+
+// --- a refused @Watchable subscription is closed, not left open
+W.prototype.locked = function (res, req) {
+  return req.getPayload();
+};
+decorate(
+  W,
+  "locked",
+  Watchable({ event: "locked-chan", middlewares: [{ boot: (res) => res.error("You are not logged in") }] })
+);
+
+test("a refused @Watchable subscription says why, then closes with 4401", async () => {
+  const ws = connect({ n: "W", f: "locked", c: ["*"] });
+  const closed = await ws.closed;
+  assert.strictEqual(closed.code, 4401);
+  assert.strictEqual(closed.reason, "You are not logged in");
+  assert.strictEqual(ws.frames[0]?.msg, "You are not logged in");
+});
+
+test("a plain verb refused on connect keeps its socket for later frames", async () => {
+  // X.secret's middleware always refuses; the token may come in a later frame
+  const ws = connect({ n: "X", f: "secret" });
+  await ws.opened;
+  await sleep(100);
+  assert.strictEqual(ws.readyState, WebSocket.OPEN);
+  ws.close();
+  await ws.closed;
+});
+
+// --- per-IP websocket cap
+async function capServer(config) {
+  const query = new Query({
+    port: "0",
+    rootPath: "/graph",
+    CORSWhitelist: [],
+    ...config,
+  }).execute({}, { X });
+  await new Promise((resolve) => query.server.listen(0, "127.0.0.1", resolve));
+  return query;
+}
+
+function open(query, headers = {}) {
+  const url = `ws://127.0.0.1:${query.server.address().port}/watch?query=${encodeURIComponent(
+    JSON.stringify({ n: "X", f: "echo", c: ["*"] })
+  )}`;
+  const ws = new WebSocket(url, { headers });
+  ws.on("error", () => {});
+  ws.outcome = new Promise((resolve) => {
+    ws.on("open", () => resolve("open"));
+    ws.on("unexpected-response", (req, res) => resolve(res.statusCode));
+  });
+  return ws;
+}
+
+async function closeAll(query, sockets) {
+  for (const ws of sockets) ws.terminate();
+  query.server.close();
+  query.server.closeAllConnections?.();
+}
+
+test("an IP over maxConnectionsPerIp gets a 429, and a slot frees on close", async () => {
+  const query = await capServer({ maxConnectionsPerIp: 2 });
+  const a = open(query);
+  const b = open(query);
+  assert.strictEqual(await a.outcome, "open");
+  assert.strictEqual(await b.outcome, "open");
+
+  const c = open(query);
+  assert.strictEqual(await c.outcome, 429);
+
+  a.close();
+  await new Promise((resolve) => a.on("close", resolve));
+  await sleep(50);
+  const d = open(query);
+  assert.strictEqual(await d.outcome, "open");
+  await closeAll(query, [a, b, c, d]);
+});
+
+test("X-Forwarded-For is ignored unless trustProxy is on", async () => {
+  // off: a client can't dodge the cap by writing its own header
+  const strict = await capServer({ maxConnectionsPerIp: 1 });
+  const s1 = open(strict, { "x-forwarded-for": "203.0.113.1" });
+  const s2 = open(strict, { "x-forwarded-for": "203.0.113.2" });
+  assert.strictEqual(await s1.outcome, "open");
+  assert.strictEqual(await s2.outcome, 429);
+  await closeAll(strict, [s1, s2]);
+
+  // on: each client behind the proxy has its own slots, read from the last hop
+  const proxied = await capServer({ maxConnectionsPerIp: 1, trustProxy: true });
+  const p1 = open(proxied, { "x-forwarded-for": "203.0.113.1" });
+  const p2 = open(proxied, { "x-forwarded-for": "203.0.113.2" });
+  // a client-written first hop doesn't change which slot it uses
+  const p3 = open(proxied, { "x-forwarded-for": "198.51.100.9, 203.0.113.1" });
+  assert.strictEqual(await p1.outcome, "open");
+  assert.strictEqual(await p2.outcome, "open");
+  assert.strictEqual(await p3.outcome, 429);
+  await closeAll(proxied, [p1, p2, p3]);
+});
+
+test("maxConnectionsPerIp 0 turns the cap off", async () => {
+  const query = await capServer({ maxConnectionsPerIp: 0 });
+  const sockets = Array.from({ length: 5 }, () => open(query));
+  for (const ws of sockets) assert.strictEqual(await ws.outcome, "open");
+  await closeAll(query, sockets);
+});

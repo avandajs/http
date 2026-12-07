@@ -16,6 +16,16 @@ const errors_1 = require("./errors");
 const exposed_1 = require("./verbs/exposed");
 dns_1.default.setDefaultResultOrder("ipv4first");
 const hasOwn = (target, key) => Object.prototype.hasOwnProperty.call(target, key);
+// Drops excluded columns from data a controller returned without a Response,
+// the same way the Response path does: on the object, or on each row of an
+// array. Serialised first so Sequelize instances lose them too.
+const withoutExcluded = (data, exclude) => {
+    if (!(exclude === null || exclude === void 0 ? void 0 : exclude.length) || data === null || typeof data != "object")
+        return data;
+    const plain = JSON.parse(JSON.stringify(data));
+    const strip = (row) => ((0, lodash_1.isPlainObject)(row) ? (0, lodash_1.omit)(row, exclude) : row);
+    return Array.isArray(plain) ? plain.map(strip) : strip(plain);
+};
 const axiosInstance = axios_1.default.create({
     httpAgent: new http_1.default.Agent({
         keepAlive: true,
@@ -40,6 +50,10 @@ class Request {
         this.controllers = {};
         this.models = {};
         this.executeWatchable = true;
+        // What get()/post()/... send. Only setHeaders(), setAuthToken() and setData()
+        // fill these, so an incoming request's own headers (its bearer token, its
+        // cookies) and body are never forwarded to the host a controller calls.
+        this.outboundHeaders = {};
     }
     async getController(query) {
         let name = query.n;
@@ -266,8 +280,8 @@ class Request {
         }
         if (!(controllerResponse instanceof response_1.default) &&
             typeof controllerResponse == "object") {
-            //if response, return as is
-            return controllerResponse;
+            // raw data skips column selection, but never the controller's `exclude`
+            return withoutExcluded(controllerResponse, toExclude);
         }
         if (typeof controllerResponse == "function" &&
             !(controllerResponse instanceof response_1.default))
@@ -338,18 +352,21 @@ class Request {
     }
     setData(data) {
         this.data = data;
+        this.outboundData = data;
         return this;
     }
     setAuthToken(token) {
         this.authToken = token;
-        this.headers["authorization"] = `Bearer ${token}`;
+        this.headers = Object.assign(Object.assign({}, this.headers), { authorization: `Bearer ${token}` });
+        this.outboundHeaders = Object.assign(Object.assign({}, this.outboundHeaders), { authorization: `Bearer ${token}` });
         return this;
     }
     setHeaders(headers) {
-        this.headers = headers;
+        this.headers = Object.assign({}, headers);
         if (this.authToken) {
             this.headers["authorization"] = `Bearer ${this.authToken}`;
         }
+        this.outboundHeaders = Object.assign({}, this.headers);
         return this;
     }
     setResponseType(type) {
@@ -405,7 +422,7 @@ class Request {
     }
     async get(url) {
         return await this.makeRequest(url, async (url) => await axiosInstance.get(url, {
-            headers: this.headers,
+            headers: this.outboundHeaders,
             timeout: this.timeout,
             responseType: this.responseType,
         }));
@@ -413,20 +430,25 @@ class Request {
     async post(url, data) {
         return await this.makeRequest(url, async (url) => {
             var _a;
-            return await axiosInstance.post(url, (_a = data !== null && data !== void 0 ? data : this.data) !== null && _a !== void 0 ? _a : {}, {
-                headers: this.headers,
+            return await axiosInstance.post(url, (_a = data !== null && data !== void 0 ? data : this.outboundData) !== null && _a !== void 0 ? _a : {}, {
+                headers: this.outboundHeaders,
                 timeout: this.timeout,
             });
         });
     }
     async delete(url, data) {
-        return await this.makeRequest(url, async (url) => { var _a; return await axiosInstance.delete(url, (_a = data !== null && data !== void 0 ? data : this.data) !== null && _a !== void 0 ? _a : {}); });
+        // the body goes in `data`: axios reads its second argument as config
+        return await this.makeRequest(url, async (url) => await axiosInstance.delete(url, {
+            data: data !== null && data !== void 0 ? data : this.outboundData,
+            headers: this.outboundHeaders,
+            timeout: this.timeout,
+        }));
     }
     async patch(url, data) {
         return await this.makeRequest(url, async (url) => {
             var _a;
-            return await axiosInstance.patch(url, (_a = data !== null && data !== void 0 ? data : this.data) !== null && _a !== void 0 ? _a : {}, {
-                headers: this.headers,
+            return await axiosInstance.patch(url, (_a = data !== null && data !== void 0 ? data : this.outboundData) !== null && _a !== void 0 ? _a : {}, {
+                headers: this.outboundHeaders,
                 timeout: this.timeout,
             });
         });
@@ -434,8 +456,8 @@ class Request {
     async put(url, data) {
         return await this.makeRequest(url, async (url) => {
             var _a;
-            return await axiosInstance.put(url, (_a = data !== null && data !== void 0 ? data : this.data) !== null && _a !== void 0 ? _a : {}, {
-                headers: this.headers,
+            return await axiosInstance.put(url, (_a = data !== null && data !== void 0 ? data : this.outboundData) !== null && _a !== void 0 ? _a : {}, {
+                headers: this.outboundHeaders,
                 timeout: this.timeout,
             });
         });

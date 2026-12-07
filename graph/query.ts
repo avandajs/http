@@ -34,6 +34,13 @@ import {
   clientErrorResponse,
   logRenderError,
 } from "../errors";
+import { Duplex } from "stream";
+
+// the @avanda/app server config, plus the websocket limits this module reads
+export type HttpServerConfig = serverConfig & {
+  maxConnectionsPerIp?: number;
+  trustProxy?: boolean;
+};
 // let CLIENTS: WebSocketClient[] = [];
 
 /*
@@ -58,15 +65,55 @@ export default class Query {
   connection: Promise<Sequelize> | Sequelize;
   models: { [model: string]: any } = {};
   controllers: { [model: string]: typeof Controller } = {};
-  serverConfig: serverConfig;
+  serverConfig: HttpServerConfig;
   static eventPath: string = "/event";
 
-  constructor(serverConfig: serverConfig) {
+  // Open websockets allowed from one client IP; 0 turns the cap off.
+  maxConnectionsPerIp: number = 100;
+  // Behind a reverse proxy every socket comes from the proxy, so the client IP
+  // is read from the last X-Forwarded-For hop instead. Only turn this on when a
+  // proxy always sets that header, or clients can pick their own IP.
+  trustProxy: boolean = false;
+  private connectionsPerIp = new Map<string, number>();
+
+  constructor(serverConfig: HttpServerConfig) {
     this.serverConfig = serverConfig;
     this.port = parseInt(serverConfig.port as string);
     this.httpPath = serverConfig.rootPath;
+    if (serverConfig.maxConnectionsPerIp !== undefined)
+      this.maxConnectionsPerIp = serverConfig.maxConnectionsPerIp;
+    if (serverConfig.trustProxy !== undefined)
+      this.trustProxy = serverConfig.trustProxy;
 
     return this;
+  }
+
+  clientIp(request: http.IncomingMessage): string {
+    const peer = request.socket.remoteAddress ?? "";
+    if (!this.trustProxy) return peer;
+    const header = request.headers["x-forwarded-for"];
+    const hops = (Array.isArray(header) ? header.join(",") : header ?? "")
+      .split(",")
+      .map((hop) => hop.trim())
+      .filter(Boolean);
+    // the proxy appends the address it saw; anything before it is client-written
+    return hops[hops.length - 1] ?? peer;
+  }
+
+  // Counts the socket against its IP until it closes. False when the IP is full.
+  private admitConnection(request: http.IncomingMessage, socket: Duplex): boolean {
+    if (!(this.maxConnectionsPerIp > 0)) return true;
+    const ip = this.clientIp(request);
+    const open = this.connectionsPerIp.get(ip) ?? 0;
+    if (open >= this.maxConnectionsPerIp) return false;
+
+    this.connectionsPerIp.set(ip, open + 1);
+    socket.once("close", () => {
+      const left = (this.connectionsPerIp.get(ip) ?? 1) - 1;
+      if (left > 0) this.connectionsPerIp.set(ip, left);
+      else this.connectionsPerIp.delete(ip);
+    });
+    return true;
   }
 
   isOriginAllowed(origin: string): boolean {
@@ -576,15 +623,33 @@ export default class Query {
     const websocketServer = new WebSocket.Server({
       noServer: true,
       path,
+      // Cap the frame size ws will assemble. Without this, ws' default 100MB
+      // limit still lets a client declare an oversized frame and crash the
+      // receiver (the RangeError the 'error' listener below now absorbs). 1MB
+      // covers watch frames; voice/snap streams raise their own limit per
+      // @Streamable maxPayload.
+      maxPayload: 1024 * 1024,
     });
 
     express.on("upgrade", (request, socket, head) => {
+      // The raw TCP socket can emit 'error' (ECONNRESET/EPIPE) while we are
+      // still rejecting or upgrading it. An unhandled 'error' on a socket is
+      // thrown and, with no process-level handler, takes the process down.
+      socket.on("error", (e: Error) =>
+        console.error("[avanda/http] websocket upgrade socket error:", e.message)
+      );
       // browsers send Origin on every websocket handshake and never ask CORS first
       if (
         !this.isRequestAllowed(request.headers.origin, request.headers.host)
       ) {
         socket.end(
           "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        return;
+      }
+      if (!this.admitConnection(request, socket)) {
+        socket.end(
+          "HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
         );
         return;
       }
@@ -597,6 +662,20 @@ export default class Query {
       "connection",
       async (websocketConnection: AvandaWebSocket, connectionRequest) => {
         const clientId = uuid();
+        // ws emits 'error' on the connection for any protocol violation in a
+        // received frame (unmasked frame, reserved opcode, frame larger than
+        // maxPayload). An unhandled 'error' on the socket is thrown and, with
+        // no process-level handler, crashes the whole process. A single
+        // malformed frame from an unauthenticated client could do this, so the
+        // listener is attached before anything can receive a frame. ws closes
+        // the connection after this, firing our 'close' handler and the normal
+        // cleanup.
+        websocketConnection.on("error", (e: Error) =>
+          console.error(
+            `[avanda/http] websocket error (client ${clientId}):`,
+            e.message
+          )
+        );
         let request = Object.assign(
           Object.create(Object.getPrototypeOf(this.app.request)),
           this.app.request
@@ -762,6 +841,13 @@ export default class Query {
       MATCHES: () => undefined,
     };
 
+    // a client filter must narrow the controller's query, never be widened by
+    // its orWhere(); whereAlways() keeps it ANDed (older @avanda/orm lacks it)
+    const narrow = (clause: any) =>
+      typeof (model as any).whereAlways == "function"
+        ? (model as any).whereAlways(clause)
+        : model.where(clause);
+
     for (const key of Object.keys(filters)) {
       const filter = filters[key];
       const column = key.toLowerCase();
@@ -780,7 +866,7 @@ export default class Query {
         throw new InvalidQueryError();
 
       const clause = operators[filter.op](value);
-      if (clause !== undefined) model.where({ [key]: clause } as any);
+      if (clause !== undefined) narrow({ [key]: clause });
     }
 
     return model;

@@ -23,6 +23,16 @@ dns.setDefaultResultOrder("ipv4first");
 const hasOwn = (target: any, key: string): boolean =>
   Object.prototype.hasOwnProperty.call(target, key);
 
+// Drops excluded columns from data a controller returned without a Response,
+// the same way the Response path does: on the object, or on each row of an
+// array. Serialised first so Sequelize instances lose them too.
+const withoutExcluded = (data: any, exclude?: string[]) => {
+  if (!exclude?.length || data === null || typeof data != "object") return data;
+  const plain = JSON.parse(JSON.stringify(data));
+  const strip = (row: any) => (isPlainObject(row) ? omit(row, exclude) : row);
+  return Array.isArray(plain) ? plain.map(strip) : strip(plain);
+};
+
 
 const axiosInstance = axios.create({
   httpAgent: new http.Agent({
@@ -75,6 +85,11 @@ export default class Request {
   expressRes: express.Response;
   executeWatchable: boolean = true;
   onClosedCallback?: (code?: number) => void | Promise<void>;
+  // What get()/post()/... send. Only setHeaders(), setAuthToken() and setData()
+  // fill these, so an incoming request's own headers (its bearer token, its
+  // cookies) and body are never forwarded to the host a controller calls.
+  private outboundHeaders: Datum<any> = {};
+  private outboundData?: Datum<any>;
 
   constructor() { }
 
@@ -392,8 +407,8 @@ export default class Request {
       !(controllerResponse instanceof Response) &&
       typeof controllerResponse == "object"
     ) {
-      //if response, return as is
-      return controllerResponse;
+      // raw data skips column selection, but never the controller's `exclude`
+      return withoutExcluded(controllerResponse, toExclude);
     }
 
     if (
@@ -480,18 +495,24 @@ export default class Request {
   }
   setData(data: Datum<any>): this {
     this.data = data;
+    this.outboundData = data;
     return this;
   }
   setAuthToken(token: string): this {
     this.authToken = token;
-    this.headers["authorization"] = `Bearer ${token}`;
+    this.headers = { ...this.headers, authorization: `Bearer ${token}` };
+    this.outboundHeaders = {
+      ...this.outboundHeaders,
+      authorization: `Bearer ${token}`,
+    };
     return this;
   }
   setHeaders(headers: Datum<any>): this {
-    this.headers = headers;
+    this.headers = { ...headers };
     if (this.authToken) {
       this.headers["authorization"] = `Bearer ${this.authToken}`;
     }
+    this.outboundHeaders = { ...this.headers };
     return this;
   }
 
@@ -557,7 +578,7 @@ export default class Request {
       url,
       async (url) =>
         await axiosInstance.get(url, {
-          headers: this.headers,
+          headers: this.outboundHeaders,
           timeout: this.timeout,
           responseType: this.responseType,
         })
@@ -568,25 +589,30 @@ export default class Request {
     return await this.makeRequest(
       url,
       async (url) =>
-        await axiosInstance.post(url, data ?? this.data ?? {}, {
-          headers: this.headers,
+        await axiosInstance.post(url, data ?? this.outboundData ?? {}, {
+          headers: this.outboundHeaders,
           timeout: this.timeout,
         })
     );
   }
   async delete(url: string, data?: Datum<any>): Promise<Response> {
+    // the body goes in `data`: axios reads its second argument as config
     return await this.makeRequest(
       url,
       async (url) =>
-        await axiosInstance.delete(url, data ?? this.data ?? {})
+        await axiosInstance.delete(url, {
+          data: data ?? this.outboundData,
+          headers: this.outboundHeaders,
+          timeout: this.timeout,
+        })
     );
   }
   async patch(url: string, data?: Datum<any>): Promise<Response> {
     return await this.makeRequest(
       url,
       async (url) =>
-        await axiosInstance.patch(url, data ?? this.data ?? {}, {
-          headers: this.headers,
+        await axiosInstance.patch(url, data ?? this.outboundData ?? {}, {
+          headers: this.outboundHeaders,
           timeout: this.timeout,
         })
     );
@@ -595,8 +621,8 @@ export default class Request {
     return await this.makeRequest(
       url,
       async (url) =>
-        await axiosInstance.put(url, data ?? this.data ?? {}, {
-          headers: this.headers,
+        await axiosInstance.put(url, data ?? this.outboundData ?? {}, {
+          headers: this.outboundHeaders,
           timeout: this.timeout,
         })
     );
