@@ -164,15 +164,16 @@ export default class Query {
       });
     });
 
+    // The only JSON parser: the first one registered reads every body, so a
+    // second one with a bigger limit would never run.
     this.app.use(
       bodyParser.json({
+        limit: "100mb",
         verify: (req: any, res, buf) => {
           req.rawBody = buf; // Store raw body buffer for signature verification
         },
       })
     );
-
-    this.app.use(bodyParser.json({ limit: "100mb" }));
     this.app.use(bodyParser.urlencoded({ extended: true, limit: "100mb" }));
     this.app.use(
       cors({
@@ -188,14 +189,6 @@ export default class Query {
       })
     );
     this.app.use(express.static("public"));
-
-    this.app.use(
-      bodyParser.json({
-        verify: (req: any, res, buf) => {
-          req.rawBody = buf; // Store raw body buffer for signature verification
-        },
-      })
-    );
 
     this.app.post(
       Query.eventPath,

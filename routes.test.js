@@ -6,6 +6,7 @@ const {
   Query,
   Event,
   Get,
+  Post,
   Watchable,
   Streamable,
 } = require("./build");
@@ -61,6 +62,12 @@ class Thing extends Base {
   brokenStream() {
     throw new Error(SECRET);
   }
+  upload(res, req) {
+    return res.success("ok", {
+      file: req.getData("file")?.length ?? 0,
+      raw: req.rawBody?.length ?? 0,
+    });
+  }
   feed(res, req) {
     const payload = req.getPayload();
     if (payload?.boom) throw new Error(SECRET);
@@ -82,6 +89,13 @@ for (const [target, name] of [
     Get()(target.prototype, name, descriptor)
   );
 }
+
+const upload = Object.getOwnPropertyDescriptor(Thing.prototype, "upload");
+Object.defineProperty(
+  Thing.prototype,
+  "upload",
+  Post()(Thing.prototype, "upload", upload)
+);
 
 const feed = Object.getOwnPropertyDescriptor(Thing.prototype, "feed");
 Object.defineProperty(
@@ -265,6 +279,22 @@ test("a valid graph call still returns its normal response", async () => {
     status_code: 200,
     per_page: 0,
     total_pages: 1,
+  });
+});
+
+test("a JSON body over body-parser's 100kb default is parsed, raw body kept", async () => {
+  // a 180 KB image as base64 is about 240 KB of JSON
+  const file = "A".repeat(240_000);
+  const body = JSON.stringify({ file });
+  const r = await fetch(`${origin}/rest/Thing/upload`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body,
+  });
+  assert.strictEqual(r.status, 200);
+  assert.deepStrictEqual((await r.json()).data, {
+    file: file.length,
+    raw: Buffer.byteLength(body),
   });
 });
 

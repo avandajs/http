@@ -153,12 +153,14 @@ class Query {
                 total_pages: 0,
             });
         });
+        // The only JSON parser: the first one registered reads every body, so a
+        // second one with a bigger limit would never run.
         this.app.use(bodyParser.json({
+            limit: "100mb",
             verify: (req, res, buf) => {
                 req.rawBody = buf; // Store raw body buffer for signature verification
             },
         }));
-        this.app.use(bodyParser.json({ limit: "100mb" }));
         this.app.use(bodyParser.urlencoded({ extended: true, limit: "100mb" }));
         this.app.use((0, cors_1.default)({
             credentials: true,
@@ -169,11 +171,6 @@ class Query {
             useTempFiles: true,
         }));
         this.app.use(express_1.default.static("public"));
-        this.app.use(bodyParser.json({
-            verify: (req, res, buf) => {
-                req.rawBody = buf; // Store raw body buffer for signature verification
-            },
-        }));
         this.app.post(Query.eventPath, async (req, res) => {
             var _a;
             // only another service holding the shared secret may emit here
@@ -729,5 +726,5 @@ class Query {
         return model;
     }
 }
-Query.eventPath = "/event";
 exports.default = Query;
+Query.eventPath = "/event";
